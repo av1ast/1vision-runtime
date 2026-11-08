@@ -38,6 +38,9 @@
           <button class="tab" type="button" data-view-target="custom-nodes">
             Custom nodes
           </button>
+          <button class="tab" type="button" data-view-target="outputs">
+            Outputs
+          </button>
         </nav>
       </div>
     </header>
@@ -203,6 +206,42 @@
             <p class="empty-state">Completed custom nodes will appear here.</p>
           </div>
         </section>
+      </section>
+      <!-- Outputs: a toolbar over a thumbnail grid of finished generations. -->
+      <section id="view-outputs" class="app-view view-outputs" data-view="outputs" hidden>
+        <header class="hero">
+          <p class="eyebrow">Outputs</p>
+          <h1>Your <span class="accent">generations</span></h1>
+          <p class="lede">
+            Final images and videos saved in <code>ComfyUI/output</code>. Previews are left
+            out. Click files to select them, or grab everything at once.
+          </p>
+        </header>
+
+        <div class="outputs-toolbar">
+          <div class="filter-chips" role="group" aria-label="Show">
+            <button class="chip is-active" type="button" data-output-filter="all">All</button>
+            <button class="chip" type="button" data-output-filter="image">Photos</button>
+            <button class="chip" type="button" data-output-filter="video">Videos</button>
+          </div>
+          <span id="outputs-state" class="catalog-state">Loading...</span>
+          <div class="outputs-actions">
+            <button id="outputs-refresh" class="button button-ghost button-small" type="button">
+              Refresh
+            </button>
+            <button id="outputs-clear" class="button button-ghost button-small" type="button" hidden>
+              Clear selection
+            </button>
+            <button id="outputs-download" class="button button-primary button-small" type="button" disabled>
+              Download all
+            </button>
+          </div>
+        </div>
+
+        <div id="outputs-grid" class="outputs-grid" aria-live="polite"></div>
+        <form id="outputs-zip-form" method="post" action="/api/outputs/zip" hidden>
+          <input id="outputs-zip-paths" type="hidden" name="paths" />
+        </form>
       </section>
     </main>
 

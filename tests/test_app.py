@@ -3759,7 +3759,7 @@ def test_every_view_target_has_a_view_and_appears_in_view_names() -> None:
 
     # A nav button with no matching view is the dead-tab bug this project has had.
     assert targets == views == declared
-    assert declared == {"workflows", "custom-models", "custom-nodes"}
+    assert declared == {"workflows", "custom-models", "custom-nodes", "outputs"}
 
 
 UPSELL_HARNESS = r"""
@@ -6343,3 +6343,90 @@ def test_model_links_expose_a_file_at_a_second_path(tmp_path, monkeypatch) -> No
     assert target.read_bytes() == b"rife"
     assert not (tmp_path / "escape.pth").exists()
     assert len(controller.state.warnings) == 2
+
+
+def _outputs_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    output_dir = tmp_path / "output"
+    (output_dir / "krea").mkdir(parents=True)
+    (output_dir / ".cache").mkdir()
+    (output_dir / "first.png").write_bytes(b"png-one")
+    (output_dir / "krea" / "second.mp4").write_bytes(b"video-two")
+    (output_dir / "ComfyUI_temp_abcd_00001_.png").write_bytes(b"temp")
+    (output_dir / ".cache" / "hidden.png").write_bytes(b"hidden")
+    (output_dir / "notes.txt").write_text("not an output")
+    os.utime(output_dir / "first.png", (1_000, 1_000))
+    os.utime(output_dir / "krea" / "second.mp4", (2_000, 2_000))
+    (tmp_path / "secret.png").write_bytes(b"outside")
+    monkeypatch.setattr(launcher_app, "OUTPUT_DIR", output_dir)
+    # No ComfyUI here, so previews fall back to the original file.
+    monkeypatch.setattr(launcher_app, "COMFYUI_LOCAL_URL", "http://127.0.0.1:9")
+    return output_dir
+
+
+def test_outputs_lists_only_finished_images_and_videos_newest_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _outputs_dir(tmp_path, monkeypatch)
+    with TestClient(launcher_app.app) as client:
+        items = client.get("/api/outputs").json()["outputs"]
+
+    assert [(item["path"], item["kind"]) for item in items] == [
+        ("krea/second.mp4", "video"),
+        ("first.png", "image"),
+    ]
+    assert items[1]["size_bytes"] == len(b"png-one")
+
+
+def test_an_output_downloads_as_an_attachment_and_previews_without_comfyui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _outputs_dir(tmp_path, monkeypatch)
+    with TestClient(launcher_app.app) as client:
+        download = client.get("/api/outputs/file", params={"path": "first.png", "download": 1})
+        preview = client.get("/api/outputs/preview", params={"path": "first.png"})
+
+    assert download.status_code == 200
+    assert download.content == b"png-one"
+    assert download.headers["content-disposition"].startswith("attachment")
+    assert preview.status_code == 200
+    assert preview.content == b"png-one"
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["../secret.png", "/etc/passwd", "notes.txt", ".cache/../../secret.png", "missing.png", ""],
+)
+def test_outputs_refuse_paths_outside_the_output_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    _outputs_dir(tmp_path, monkeypatch)
+    with TestClient(launcher_app.app) as client:
+        response = client.get("/api/outputs/file", params={"path": path})
+
+    assert response.status_code == 404
+
+
+def test_selected_outputs_download_as_one_zip_that_is_cleaned_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import zipfile
+
+    _outputs_dir(tmp_path, monkeypatch)
+    before = set(Path(tempfile.gettempdir()).glob("1vision-outputs-*.zip"))
+    with TestClient(launcher_app.app) as client:
+        response = client.post(
+            "/api/outputs/zip",
+            data={"paths": json.dumps(["first.png", "krea/second.mp4", "first.png"])},
+        )
+        refused = client.post(
+            "/api/outputs/zip", data={"paths": json.dumps(["../secret.png"])}
+        )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
+        assert sorted(bundle.namelist()) == ["first.png", "krea/second.mp4"]
+        assert bundle.read("krea/second.mp4") == b"video-two"
+    assert refused.status_code == 404
+    assert set(Path(tempfile.gettempdir()).glob("1vision-outputs-*.zip")) == before

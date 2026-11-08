@@ -33,11 +33,19 @@ const elements = {
   installedNodeState: document.querySelector("#installed-node-state"),
   customNodeRestart: document.querySelector("#custom-node-restart-button"),
   customNodeRestartError: document.querySelector("#custom-node-restart-error"),
+  outputFilters: [...document.querySelectorAll("[data-output-filter]")],
+  outputsState: document.querySelector("#outputs-state"),
+  outputsGrid: document.querySelector("#outputs-grid"),
+  outputsRefresh: document.querySelector("#outputs-refresh"),
+  outputsClear: document.querySelector("#outputs-clear"),
+  outputsDownload: document.querySelector("#outputs-download"),
+  outputsZipForm: document.querySelector("#outputs-zip-form"),
+  outputsZipPaths: document.querySelector("#outputs-zip-paths"),
 };
 
 // One list, used by both selectView and initialise. Keeping two copies is what let
 // a new view silently fall through to Workflows.
-const VIEW_NAMES = ["workflows", "custom-models", "custom-nodes"];
+const VIEW_NAMES = ["workflows", "custom-models", "custom-nodes", "outputs"];
 
 const runningStates = new Set(["running"]);
 let selectedView = "workflows";
@@ -52,6 +60,9 @@ let draftSequence = 0;
 let modelDrafts = [];
 let nodeDraftSequence = 0;
 let nodeDrafts = [];
+let outputs = [];
+let outputFilter = "all";
+const selectedOutputs = new Set();
 
 function escapeText(value) {
   const node = document.createElement("span");
@@ -94,6 +105,7 @@ function selectView(viewName, updateHash = true) {
   if (updateHash) {
     window.history.replaceState(null, "", `#${selected}`);
   }
+  if (selected === "outputs") loadOutputs();
 }
 
 function renderWorkflows(isBusy = false) {
@@ -697,6 +709,154 @@ function beginCustomNodePolling() {
   }, 700);
 }
 
+function visibleOutputs() {
+  return outputFilter === "all"
+    ? outputs
+    : outputs.filter((item) => item.kind === outputFilter);
+}
+
+function outputUrl(endpoint, item, extra = "") {
+  return `/api/outputs/${endpoint}?path=${encodeURIComponent(item.path)}${extra}`;
+}
+
+function formatOutputTime(seconds) {
+  const date = new Date(seconds * 1000);
+  return date.toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function renderOutputActions() {
+  const shown = visibleOutputs();
+  const count = selectedOutputs.size;
+  elements.outputsClear.hidden = count === 0;
+  elements.outputsDownload.disabled = shown.length === 0 && count === 0;
+  elements.outputsDownload.textContent = count
+    ? `Download selected (${count})`
+    : `Download all${shown.length ? ` (${shown.length})` : ""}`;
+}
+
+function renderOutputs() {
+  const shown = visibleOutputs();
+  elements.outputFilters.forEach((chip) => {
+    chip.classList.toggle("is-active", chip.dataset.outputFilter === outputFilter);
+  });
+  const total = formatBytes(shown.reduce((sum, item) => sum + item.size_bytes, 0));
+  elements.outputsState.textContent = `${shown.length} ${
+    shown.length === 1 ? "file" : "files"
+  }${total ? ` · ${total}` : ""}`;
+
+  if (!shown.length) {
+    elements.outputsGrid.innerHTML = `<p class="empty-state">${
+      outputs.length
+        ? "Nothing of this kind yet."
+        : "Nothing generated yet. Finished images and videos will appear here."
+    }</p>`;
+    renderOutputActions();
+    return;
+  }
+
+  elements.outputsGrid.innerHTML = shown
+    .map((item) => {
+      const selected = selectedOutputs.has(item.path);
+      const thumb =
+        item.kind === "video"
+          ? `<video class="output-thumb" src="${outputUrl("file", item)}#t=0.1" preload="metadata" muted playsinline></video>`
+          : `<img class="output-thumb" src="${outputUrl("preview", item, `&v=${item.modified}`)}" alt="" loading="lazy" decoding="async" />`;
+      return `
+        <div
+          class="output-card${selected ? " is-selected" : ""}"
+          role="checkbox"
+          tabindex="0"
+          aria-checked="${selected}"
+          aria-label="${escapeText(item.name)}"
+          data-output-path="${escapeText(item.path)}"
+        >
+          ${thumb}
+          <span class="output-check" aria-hidden="true">${selected ? "&#10003;" : ""}</span>
+          ${item.kind === "video" ? '<span class="output-kind">Video</span>' : ""}
+          <div class="output-meta">
+            <span class="output-text">
+              <span class="output-name" title="${escapeText(item.path)}">${escapeText(item.name)}</span>
+              <span class="output-detail">${escapeText(
+                `${formatBytes(item.size_bytes)} · ${formatOutputTime(item.modified)}`,
+              )}</span>
+            </span>
+            <a
+              class="output-save"
+              href="${outputUrl("file", item, "&download=1")}"
+              download
+              aria-label="Download ${escapeText(item.name)}"
+              title="Download"
+            >&darr;</a>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  elements.outputsGrid.querySelectorAll("[data-output-path]").forEach((card) => {
+    const toggle = () => {
+      const path = card.dataset.outputPath;
+      if (selectedOutputs.has(path)) selectedOutputs.delete(path);
+      else selectedOutputs.add(path);
+      renderOutputs();
+    };
+    card.addEventListener("click", (event) => {
+      if (event.target.closest(".output-save")) return;
+      toggle();
+    });
+    card.addEventListener("keydown", (event) => {
+      if (event.key === " " || event.key === "Enter") {
+        event.preventDefault();
+        toggle();
+      }
+    });
+  });
+  renderOutputActions();
+}
+
+async function loadOutputs() {
+  elements.outputsRefresh.disabled = true;
+  try {
+    const data = await fetchJson("/api/outputs");
+    outputs = data.outputs || [];
+    // Forget selections for files that are gone, so the count never lies.
+    const present = new Set(outputs.map((item) => item.path));
+    [...selectedOutputs].forEach((path) => {
+      if (!present.has(path)) selectedOutputs.delete(path);
+    });
+    renderOutputs();
+  } catch (error) {
+    elements.outputsState.textContent = "Outputs unavailable";
+    elements.outputsGrid.innerHTML = `<p class="empty-state">${escapeText(error.message)}</p>`;
+  } finally {
+    elements.outputsRefresh.disabled = false;
+  }
+}
+
+function downloadOutputs() {
+  const paths = selectedOutputs.size
+    ? [...selectedOutputs]
+    : visibleOutputs().map((item) => item.path);
+  if (!paths.length) return;
+  if (paths.length === 1) {
+    // One file needs no zip.
+    const link = document.createElement("a");
+    link.href = outputUrl("file", { path: paths[0] }, "&download=1");
+    link.download = "";
+    link.click();
+    return;
+  }
+  elements.outputsZipPaths.value = JSON.stringify(paths);
+  elements.outputsZipForm.submit();
+  elements.outputsDownload.textContent = "Preparing zip...";
+  setTimeout(renderOutputActions, 4000);
+}
+
 elements.navLinks.forEach((link) => {
   link.addEventListener("click", () => selectView(link.dataset.viewTarget));
 });
@@ -775,6 +935,18 @@ elements.debugDownload.addEventListener("click", () => {
   URL.revokeObjectURL(url);
 });
 elements.customNodeRestart.addEventListener("click", restartComfyUI);
+elements.outputFilters.forEach((chip) => {
+  chip.addEventListener("click", () => {
+    outputFilter = chip.dataset.outputFilter;
+    renderOutputs();
+  });
+});
+elements.outputsRefresh.addEventListener("click", loadOutputs);
+elements.outputsClear.addEventListener("click", () => {
+  selectedOutputs.clear();
+  renderOutputs();
+});
+elements.outputsDownload.addEventListener("click", downloadOutputs);
 
 async function initialise() {
   const requestedView = window.location.hash.replace("#", "");

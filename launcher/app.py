@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import time
+import zipfile
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -22,8 +23,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, PlainTextResponse, Response
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, SecretStr, field_validator
 
@@ -41,6 +43,9 @@ COMFYUI_DIR = Path(
     os.getenv("COMFYUI_DIR", "/workspace/runpod-slim/ComfyUI")
 ).resolve()
 CUSTOM_NODES_DIR = COMFYUI_DIR / "custom_nodes"
+# Where SaveImage / video-save nodes write. Previews go to ComfyUI/temp, which is
+# deliberately never listed: the Outputs page shows final files only.
+OUTPUT_DIR = COMFYUI_DIR / "output"
 COMFYUI_VENV = COMFYUI_DIR / ".venv-cu128"
 COMFYUI_LOCAL_URL = os.getenv("COMFYUI_LOCAL_URL", "http://127.0.0.1:8188").rstrip("/")
 # One spelling, used both to pin `origin` and to ask what master is. Two literals could
@@ -4357,6 +4362,162 @@ async def add_custom_node(request: CustomNodeRequest) -> dict[str, Any]:
         return await custom_node_controller.enqueue(request.url)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+OUTPUT_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+OUTPUT_VIDEO_SUFFIXES = {".mp4", ".webm", ".mov", ".mkv"}
+OUTPUT_LIST_LIMIT = 1000
+
+
+def output_kind(path: Path) -> str | None:
+    suffix = path.suffix.lower()
+    if suffix in OUTPUT_IMAGE_SUFFIXES:
+        return "image"
+    if suffix in OUTPUT_VIDEO_SUFFIXES:
+        return "video"
+    return None
+
+
+def list_outputs() -> list[dict[str, Any]]:
+    root = OUTPUT_DIR
+    if not root.is_dir():
+        return []
+    found: list[dict[str, Any]] = []
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        # Hidden folders, and ComfyUI's own "_temp_" saves, are not finished work.
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        if "_temp_" in path.name:
+            continue
+        kind = output_kind(path)
+        if kind is None:
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if not path.is_file():
+            continue
+        found.append(
+            {
+                "path": relative.as_posix(),
+                "name": path.name,
+                "kind": kind,
+                "size_bytes": stat.st_size,
+                "modified": stat.st_mtime,
+            }
+        )
+    found.sort(key=lambda item: item["modified"], reverse=True)
+    return found[:OUTPUT_LIST_LIMIT]
+
+
+def output_file(relative_path: str) -> Path:
+    """Resolve a path from the browser to a file inside OUTPUT_DIR, or 404."""
+    root = OUTPUT_DIR.resolve()
+    pure = PurePosixPath(str(relative_path or "").replace("\\", "/"))
+    if not pure.parts or pure.is_absolute() or ".." in pure.parts:
+        raise HTTPException(status_code=404, detail="Output not found")
+    candidate = (root / Path(*pure.parts)).resolve()
+    if (
+        not candidate.is_relative_to(root)
+        or not candidate.is_file()
+        or output_kind(candidate) is None
+    ):
+        raise HTTPException(status_code=404, detail="Output not found")
+    return candidate
+
+
+def build_outputs_zip(files: list[Path]) -> Path:
+    root = OUTPUT_DIR.resolve()
+    handle = tempfile.NamedTemporaryFile(prefix="1vision-outputs-", suffix=".zip", delete=False)
+    handle.close()
+    archive = Path(handle.name)
+    try:
+        # PNG, JPEG and MP4 are already compressed; storing is as small and far faster.
+        # strict_timestamps=False clamps odd mtimes (before 1980) instead of failing.
+        with zipfile.ZipFile(
+            archive,
+            "w",
+            compression=zipfile.ZIP_STORED,
+            allowZip64=True,
+            strict_timestamps=False,
+        ) as bundle:
+            for file in files:
+                bundle.write(file, file.relative_to(root).as_posix())
+    except BaseException:
+        archive.unlink(missing_ok=True)
+        raise
+    return archive
+
+
+@app.get("/api/outputs")
+async def outputs() -> dict[str, Any]:
+    items = await asyncio.to_thread(list_outputs)
+    return {"outputs": items, "limit": OUTPUT_LIST_LIMIT}
+
+
+@app.get("/api/outputs/file")
+async def output_download(path: str, download: bool = False) -> FileResponse:
+    file = output_file(path)
+    return FileResponse(
+        file,
+        filename=file.name,
+        content_disposition_type="attachment" if download else "inline",
+    )
+
+
+@app.get("/api/outputs/preview")
+async def output_preview(path: str) -> Response:
+    file = output_file(path)
+    cache = {"Cache-Control": "private, max-age=86400"}
+    if output_kind(file) == "image" and file.suffix.lower() != ".gif":
+        # ComfyUI re-encodes to WebP for us, typically a tenth of a full PNG.
+        relative = file.relative_to(OUTPUT_DIR.resolve())
+        subfolder = relative.parent.as_posix()
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                response = await client.get(
+                    f"{COMFYUI_LOCAL_URL}/view",
+                    params={
+                        "filename": file.name,
+                        "subfolder": "" if subfolder == "." else subfolder,
+                        "type": "output",
+                        "preview": "webp;75",
+                    },
+                )
+            if response.status_code == 200 and response.content:
+                return Response(
+                    response.content,
+                    media_type=response.headers.get("content-type", "image/webp"),
+                    headers=cache,
+                )
+        except httpx.HTTPError:
+            pass
+    # ComfyUI is down or restarting: the original still works as a preview.
+    return FileResponse(file, headers=cache)
+
+
+@app.post("/api/outputs/zip")
+async def outputs_zip(request: Request) -> FileResponse:
+    # A plain form post, so the browser streams the zip to disk itself instead of
+    # holding gigabytes of video in memory the way fetch() would.
+    form = dict(parse_qsl((await request.body()).decode("utf-8", "replace")))
+    try:
+        paths = json.loads(form.get("paths", "[]"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid file list") from exc
+    if not isinstance(paths, list) or not paths:
+        raise HTTPException(status_code=400, detail="No files selected")
+    files = list(dict.fromkeys(output_file(str(item)) for item in paths))
+    archive = await asyncio.to_thread(build_outputs_zip, files)
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    return FileResponse(
+        archive,
+        media_type="application/zip",
+        filename=f"1vision-outputs-{stamp}.zip",
+        background=BackgroundTask(archive.unlink, missing_ok=True),
+    )
 
 
 def account_snapshot() -> dict[str, Any]:
