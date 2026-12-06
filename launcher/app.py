@@ -3934,6 +3934,36 @@ class JobController:
                 )
             extra_index_args = ["--extra-index-url", extra_index]
 
+        # Modules that prove the pack's dependencies are already importable. When every
+        # one imports, pip is skipped entirely: on a pod whose /workspace is a network
+        # disk, pip can sit for many minutes resolving packages that are all present.
+        import_check = node.get("requirements_import_check") or []
+        if not isinstance(import_check, list) or not all(
+            isinstance(module, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", module)
+            for module in import_check
+        ):
+            raise RuntimeError(f"Custom node {name} has an invalid import check.")
+
+        # Exact pins handed to pip as a constraints file, so a pack that asks for torch
+        # unpinned cannot swap the CUDA build ComfyUI starts on.
+        constraints = node.get("requirements_constraints") or []
+        if not isinstance(constraints, list) or not all(
+            isinstance(pin, str)
+            and re.fullmatch(r"[A-Za-z0-9._-]+==[A-Za-z0-9.+!_-]+", pin)
+            for pin in constraints
+        ):
+            raise RuntimeError(f"Custom node {name} has invalid requirement pins.")
+
+        pip_timeout = node.get("requirements_timeout", 1800)
+        if (
+            not isinstance(pip_timeout, int)
+            or isinstance(pip_timeout, bool)
+            or not 60 <= pip_timeout <= 1800
+        ):
+            raise RuntimeError(
+                f"Custom node {name} needs a requirements timeout of 60-1800 seconds."
+            )
+
         if not destination.exists():
             step("cloning")
             clone_started = time.monotonic()
@@ -4033,70 +4063,54 @@ class JobController:
 
         self.state.restart_required = True
         requirements = destination / "requirements.txt"
-        if node.get("install_requirements", True) and requirements.exists():
-            step("installing dependencies")
-            dependencies_started = time.monotonic()
-            pip = COMFYUI_VENV / "bin" / "python"
-            if not pip.exists():
-                pip = Path("python3.12")
-            returncode, output = await self._run_process(
+        pip = COMFYUI_VENV / "bin" / "python"
+        if not pip.exists():
+            pip = Path("python3.12")
+        needs_requirements = bool(
+            node.get("install_requirements", True) and requirements.exists()
+        )
+        if needs_requirements and import_check:
+            step("checking dependencies")
+            returncode, _ = await self._run_process(
                 pip,
-                "-m",
-                "pip",
-                "install",
-                # ComfyUI-Impact-Pack's requirements.txt ends with
-                # git+https://github.com/facebookresearch/sam2. A VCS requirement has no
-                # wheel, so pip runs a PEP 517 build, and build isolation is
-                # --ignore-installed by definition: sam2's pyproject.toml asks for
-                # setuptools>=61 and torch>=2.5.1, so pip downloaded a second complete
-                # torch plus the whole nvidia CUDA stack into a temp overlay to read one
-                # package's metadata - while the pod's own torch sat installed. At the
-                # 87-142 KB/s that pod measured against PyPI, 3 GB is about seven hours.
-                #
-                # Building against what is already installed instead: 264 kB, seconds,
-                # and the native extension still built. Measured on that same pod.
-                "--no-build-isolation",
-                # The venv has include-system-site-packages = true - confirmed on the pod
-                # by pip resolving torch out of /usr/local/lib/python3.12/dist-packages
-                # from inside it - so the image's preinstalled packages are visible here.
-                "--timeout",
-                "15",
-                "--retries",
-                "3",
-                *extra_index_args,
-                "-r",
-                requirements,
-                timeout=1800,
+                "-c",
+                "import " + ", ".join(import_check),
+                timeout=120,
             )
-            if returncode and needs_build_isolation(output):
-                # A package whose build backend genuinely is not installed. This costs
-                # the multi-gigabyte download the flag above exists to avoid, which is
-                # why needs_build_isolation refuses to guess.
-                retried_with_isolation = True
+            if returncode == 0:
+                needs_requirements = False
                 print(
-                    f"1Vision launcher: {name}: build backend missing; "
-                    f"retrying with build isolation.",
+                    f"1Vision launcher: {name}: dependencies already importable; "
+                    f"skipping pip.",
                     flush=True,
                 )
-                returncode, output = await self._run_process(
+
+        constraint_args: list[Any] = []
+        constraints_file: Path | None = None
+        if needs_requirements and constraints:
+            handle = tempfile.NamedTemporaryFile(
+                "w", prefix="1vision-constraints-", suffix=".txt", delete=False
+            )
+            with handle:
+                handle.writelines(f"{pin}\n" for pin in constraints)
+            constraints_file = Path(handle.name)
+            constraint_args = ["-c", constraints_file]
+
+        try:
+            if needs_requirements:
+                step("installing dependencies")
+                dependencies_started = time.monotonic()
+                retried_with_isolation = await self._install_node_requirements(
+                    name,
                     pip,
-                    "-m",
-                    "pip",
-                    "install",
-                    "--timeout",
-                    "15",
-                    "--retries",
-                    "3",
-                    *extra_index_args,
-                    "-r",
                     requirements,
-                    timeout=1800,
+                    [*extra_index_args, *constraint_args],
+                    pip_timeout,
                 )
-            if returncode:
-                raise RuntimeError(
-                    f"Dependencies failed for {name}: {output[-500:]}"
-                )
-            dependencies_seconds = time.monotonic() - dependencies_started
+                dependencies_seconds = time.monotonic() - dependencies_started
+        finally:
+            if constraints_file is not None:
+                constraints_file.unlink(missing_ok=True)
 
         # One permanent line per node, same purpose and shape as _log_file_timing. This
         # is the measurement that decides whether the per-node pip runs are worth
@@ -4120,6 +4134,73 @@ class JobController:
             total_seconds=total_seconds,
             retried_with_isolation=retried_with_isolation,
         )
+
+    async def _install_node_requirements(
+        self,
+        name: str,
+        pip: Path,
+        requirements: Path,
+        extra_args: list[Any],
+        timeout: int,
+    ) -> bool:
+        """pip-install one pack's requirements.txt; True when it fell back to isolation."""
+        retried_with_isolation = False
+        returncode, output = await self._run_process(
+            pip,
+            "-m",
+            "pip",
+            "install",
+            # ComfyUI-Impact-Pack's requirements.txt ends with
+            # git+https://github.com/facebookresearch/sam2. A VCS requirement has no
+            # wheel, so pip runs a PEP 517 build, and build isolation is
+            # --ignore-installed by definition: sam2's pyproject.toml asks for
+            # setuptools>=61 and torch>=2.5.1, so pip downloaded a second complete
+            # torch plus the whole nvidia CUDA stack into a temp overlay to read one
+            # package's metadata - while the pod's own torch sat installed. At the
+            # 87-142 KB/s that pod measured against PyPI, 3 GB is about seven hours.
+            #
+            # Building against what is already installed instead: 264 kB, seconds,
+            # and the native extension still built. Measured on that same pod.
+            "--no-build-isolation",
+            # The venv has include-system-site-packages = true - confirmed on the pod
+            # by pip resolving torch out of /usr/local/lib/python3.12/dist-packages
+            # from inside it - so the image's preinstalled packages are visible here.
+            "--timeout",
+            "15",
+            "--retries",
+            "3",
+            *extra_args,
+            "-r",
+            requirements,
+            timeout=timeout,
+        )
+        if returncode and needs_build_isolation(output):
+            # A package whose build backend genuinely is not installed. This costs
+            # the multi-gigabyte download the flag above exists to avoid, which is
+            # why needs_build_isolation refuses to guess.
+            retried_with_isolation = True
+            print(
+                f"1Vision launcher: {name}: build backend missing; "
+                f"retrying with build isolation.",
+                flush=True,
+            )
+            returncode, output = await self._run_process(
+                pip,
+                "-m",
+                "pip",
+                "install",
+                "--timeout",
+                "15",
+                "--retries",
+                "3",
+                *extra_args,
+                "-r",
+                requirements,
+                timeout=timeout,
+            )
+        if returncode:
+            raise RuntimeError(f"Dependencies failed for {name}: {output[-500:]}")
+        return retried_with_isolation
 
     async def _install_custom_nodes(self, nodes: list[dict[str, Any]]) -> None:
         CUSTOM_NODES_DIR.mkdir(parents=True, exist_ok=True)

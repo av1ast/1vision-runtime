@@ -270,8 +270,8 @@ def test_krea_2_extended_installer_matches_the_runpod_manifest() -> None:
         item for item in catalog["workflows"] if item["id"] == "krea-2-extended"
     )
 
-    assert installer["estimated_size"] == "Approx. 25.6 GB"
-    assert len(installer["files"]) == 13
+    assert installer["estimated_size"] == "Approx. 25.9 GB"
+    assert len(installer["files"]) == 14
     assert [item["name"] for item in installer["custom_nodes"]] == [
         "comfyui-krea2edit",
         "ComfyUI_Comfyroll_CustomNodes",
@@ -280,7 +280,16 @@ def test_krea_2_extended_installer_matches_the_runpod_manifest() -> None:
         "ComfyUI-Impact-Pack",
         "rgthree-comfy",
         "RES4LYF",
+        "comfyui_controlnet_aux",
+        "ComfyUI-Krea2-Ostris-Edit",
     ]
+    # The UltraReal workflow loads this pose LoRA even with the pose switched off.
+    assert "models/loras/krea2_turbo_openpose_controlnet.safetensors" in [
+        item["destination"] for item in installer["files"]
+    ]
+    controlnet_aux = installer["custom_nodes"][-2]
+    assert "torch==2.10.0+cu128" in controlnet_aux["requirements_constraints"]
+    assert controlnet_aux["requirements_timeout"] <= 600
 
     res4lyf_refs = {
         node["ref"]
@@ -6430,3 +6439,71 @@ def test_selected_outputs_download_as_one_zip_that_is_cleaned_up(
         assert bundle.read("krea/second.mp4") == b"video-two"
     assert refused.status_code == 404
     assert set(Path(tempfile.gettempdir()).glob("1vision-outputs-*.zip")) == before
+
+
+def _node_install_harness(tmp_path, monkeypatch, import_returncode: int):
+    monkeypatch.setattr(launcher_app, "CUSTOM_NODES_DIR", tmp_path / "custom_nodes")
+    controller = launcher_app.JobController()
+    calls: list = []
+
+    async def fake_process(*command, **bounds) -> tuple[int, str]:
+        normalized = tuple(str(part) for part in command)
+        constraints = None
+        if "-c" in normalized and "pip" in normalized:
+            constraints = Path(normalized[normalized.index("-c") + 1]).read_text()
+        calls.append((normalized, bounds, constraints))
+        if "clone" in normalized:
+            destination = Path(normalized[-1])
+            destination.mkdir(parents=True, exist_ok=True)
+            (destination / "requirements.txt").write_text("torch\nopencv-python\n")
+        if normalized[1:2] == ("-c",):
+            return import_returncode, ""
+        return 0, ""
+
+    monkeypatch.setattr(controller, "_run_process", fake_process)
+    node = {
+        "name": "comfyui_controlnet_aux",
+        "repo": "https://github.com/Fannovel16/comfyui_controlnet_aux.git",
+        "ref": "a" * 40,
+        "requirements_import_check": ["cv2", "yaml"],
+        "requirements_constraints": ["torch==2.10.0+cu128"],
+        "requirements_timeout": 600,
+    }
+    return controller, node, calls
+
+
+def test_requirements_are_skipped_when_the_import_check_passes(tmp_path, monkeypatch) -> None:
+    controller, node, calls = _node_install_harness(tmp_path, monkeypatch, import_returncode=0)
+    asyncio.run(controller._install_custom_node(node))
+
+    assert any(command[1:] == ("-c", "import cv2, yaml") for command, _, _ in calls)
+    assert not any("pip" in command for command, _, _ in calls)
+
+
+def test_a_failed_import_check_runs_pip_pinned_and_bounded(tmp_path, monkeypatch) -> None:
+    controller, node, calls = _node_install_harness(tmp_path, monkeypatch, import_returncode=1)
+    asyncio.run(controller._install_custom_node(node))
+
+    command, bounds, constraints = next(call for call in calls if "pip" in call[0])
+    assert constraints == "torch==2.10.0+cu128\n"
+    assert bounds["timeout"] == 600
+    # The constraints file is temporary and must not pile up on the pod.
+    assert not Path(command[command.index("-c") + 1]).exists()
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("requirements_import_check", ["cv2; import os"]),
+        ("requirements_constraints", ["torch>=2"]),
+        ("requirements_constraints", ["--index-url=http://evil.test"]),
+        ("requirements_timeout", 10),
+        ("requirements_timeout", "600"),
+    ],
+)
+def test_unsafe_requirement_settings_are_refused(tmp_path, monkeypatch, field, value) -> None:
+    controller, node, _ = _node_install_harness(tmp_path, monkeypatch, import_returncode=1)
+    node[field] = value
+
+    with pytest.raises(RuntimeError, match="Custom node comfyui_controlnet_aux"):
+        asyncio.run(controller._install_custom_node(node))

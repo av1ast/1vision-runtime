@@ -1,5 +1,5 @@
 {
-  "version": 21,
+  "version": 22,
   "workflows": [
     {
       "accent": "#5271ff",
@@ -46,10 +46,36 @@
           "name": "RES4LYF",
           "ref": "e716cd1cb2c5cff90131bf4914b75b75a0489d48",
           "repo": "https://github.com/ClownsharkBatwing/RES4LYF.git"
+        },
+        {
+          "install_requirements": true,
+          "name": "comfyui_controlnet_aux",
+          "ref": "c2655d2970d810d8a3d71deed204cdf416b66132",
+          "repo": "https://github.com/Fannovel16/comfyui_controlnet_aux.git",
+          "requirements_constraints": [
+            "torch==2.10.0+cu128",
+            "torchvision==0.25.0+cu128",
+            "torchaudio==2.10.0+cu128"
+          ],
+          "requirements_extra_index_url": "https://download.pytorch.org/whl/cu128",
+          "requirements_import_check": [
+            "cv2",
+            "yaml",
+            "huggingface_hub",
+            "numpy",
+            "PIL"
+          ],
+          "requirements_timeout": 600
+        },
+        {
+          "install_requirements": false,
+          "name": "ComfyUI-Krea2-Ostris-Edit",
+          "ref": "7756566160c4a1b24bb1bd9f0ff3ced1a83d7547",
+          "repo": "https://github.com/ostris/ComfyUI-Krea2-Ostris-Edit.git"
         }
       ],
-      "description": "Install the extended Krea 2 model stack, seven workflow LoRAs, upscaler, detection models and seven supporting custom-node packs.",
-      "estimated_size": "Approx. 25.6 GB",
+      "description": "Install the extended Krea 2 model stack, seven workflow LoRAs, a pose ControlNet LoRA, upscaler, detection models and nine supporting custom-node packs.",
+      "estimated_size": "Approx. 25.9 GB",
       "files": [
         {
           "auth": "none",
@@ -114,6 +140,14 @@
           "sha256": "fd1052897277f2cc43d7fbcb081026a031a259c7e408efa51b507b1b82ec1126",
           "size_bytes": 228588904,
           "url": "https://huggingface.co/olosalta/loras/resolve/main/phone_photography_2025_krea2.safetensors"
+        },
+        {
+          "auth": "none",
+          "destination": "models/loras/krea2_turbo_openpose_controlnet.safetensors",
+          "name": "Krea 2 Turbo OpenPose ControlNet LoRA",
+          "sha256": "0ddc3aafce4abdf7af3309b2f00c1bacdf15df1f2b4fb7adc9ff71795da90ecf",
+          "size_bytes": 228587504,
+          "url": "https://huggingface.co/thedeoxen/Krea-2-pose-controlnet/resolve/main/krea2_turbo_openpose_controlnet.safetensors"
         },
         {
           "auth": "none",
