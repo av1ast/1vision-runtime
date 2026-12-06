@@ -245,6 +245,37 @@
       </section>
     </main>
 
+    <dialog id="key-dialog" class="key-dialog" aria-labelledby="key-dialog-title">
+      <form id="key-form" class="key-form" method="dialog" novalidate>
+        <p class="key-kicker">1Vision key required</p>
+        <h2 id="key-dialog-title" class="key-title">Enter your 1Vision key</h2>
+        <p class="key-text">
+          This workflow includes the private 1Vision iPhone Camera nodes. Copy your key from
+          <a href="https://1visionai.com/mykeys" target="_blank" rel="noopener">1visionai.com/mykeys</a>
+          and paste it below. It is saved on this pod, so you only enter it once.
+        </p>
+        <input
+          id="key-input"
+          class="model-input"
+          type="password"
+          name="key"
+          placeholder="1v_…"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="1Vision key"
+        />
+        <p id="key-error" class="key-error" role="alert" hidden></p>
+        <div class="key-actions">
+          <button id="key-save" class="button button-primary" type="submit">Save &amp; install</button>
+          <button id="key-cancel" class="button button-ghost" type="button">Cancel</button>
+        </div>
+        <div class="key-skip">
+          <p>If you don't use the UltraReal workflow, skip this step. Everything else installs as usual.</p>
+          <button id="key-skip" class="button button-ghost button-small" type="button">Skip this step</button>
+        </div>
+      </form>
+    </dialog>
+
     <footer class="site-footer">1Vision &middot; ComfyUI workflow installer</footer>
 
     <script src="/app.js" defer></script>

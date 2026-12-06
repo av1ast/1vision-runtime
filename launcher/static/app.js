@@ -169,11 +169,81 @@ async function loadCatalog() {
   }
 }
 
+const keyDialog = {
+  dialog: document.querySelector("#key-dialog"),
+  form: document.querySelector("#key-form"),
+  input: document.querySelector("#key-input"),
+  error: document.querySelector("#key-error"),
+  save: document.querySelector("#key-save"),
+  cancel: document.querySelector("#key-cancel"),
+  skip: document.querySelector("#key-skip"),
+};
+
+// Resolves "saved", "skip" or "cancel". The key is saved before resolving, so a
+// wrong one keeps the dialog open with the reason instead of failing mid-install.
+function askForKey() {
+  return new Promise((resolve) => {
+    const { dialog, form, input, error, save, cancel, skip } = keyDialog;
+    input.value = "";
+    error.hidden = true;
+    save.disabled = false;
+
+    const finish = (choice) => {
+      form.removeEventListener("submit", onSubmit);
+      cancel.removeEventListener("click", onCancel);
+      skip.removeEventListener("click", onSkip);
+      dialog.removeEventListener("cancel", onCancel);
+      dialog.close();
+      resolve(choice);
+    };
+    const onCancel = (event) => {
+      event.preventDefault();
+      finish("cancel");
+    };
+    const onSkip = () => finish("skip");
+    const onSubmit = async (event) => {
+      event.preventDefault();
+      save.disabled = true;
+      error.hidden = true;
+      try {
+        await fetchJson("/api/onevision-key", {
+          method: "POST",
+          body: JSON.stringify({ key: input.value.trim() }),
+        });
+        finish("saved");
+      } catch (failure) {
+        error.textContent = failure.message;
+        error.hidden = false;
+        save.disabled = false;
+        input.focus();
+      }
+    };
+
+    form.addEventListener("submit", onSubmit);
+    cancel.addEventListener("click", onCancel);
+    skip.addEventListener("click", onSkip);
+    dialog.addEventListener("cancel", onCancel);
+    dialog.showModal();
+    input.focus();
+  });
+}
+
 async function startWorkflow(workflowId) {
+  let skipPrivate = false;
+  const workflow = workflows.find((item) => item.id === workflowId);
+  if (workflow?.needs_onevision_key) {
+    const key = await fetchJson("/api/onevision-key").catch(() => ({ saved: false }));
+    if (!key.saved) {
+      const choice = await askForKey();
+      if (choice === "cancel") return;
+      skipPrivate = choice === "skip";
+    }
+  }
   try {
     activeWorkflowId = workflowId;
     renderWorkflows(true);
-    const status = await fetchJson(`/api/install/${encodeURIComponent(workflowId)}`, {
+    const query = skipPrivate ? "?skip_private=true" : "";
+    const status = await fetchJson(`/api/install/${encodeURIComponent(workflowId)}${query}`, {
       method: "POST",
     });
     updatePanel(status);

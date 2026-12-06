@@ -6535,6 +6535,7 @@ def _node_zip(files: dict[str, str]) -> bytes:
 def _archive_harness(tmp_path, monkeypatch, responses: list, key: str = "1v_" + "a" * 48):
     nodes_dir = tmp_path / "custom_nodes"
     monkeypatch.setattr(launcher_app, "CUSTOM_NODES_DIR", nodes_dir)
+    monkeypatch.setattr(launcher_app, "ONEVISION_KEY_FILE", tmp_path / "key" / "api_key")
     monkeypatch.setenv("ONEVISION_API_KEY", key)
     requests: list = []
 
@@ -6598,7 +6599,7 @@ def test_a_new_private_node_version_replaces_the_old_folder(tmp_path, monkeypatc
 def test_a_private_node_without_a_key_says_where_to_get_one(tmp_path, monkeypatch) -> None:
     controller, _, requests = _archive_harness(tmp_path, monkeypatch, [], key="")
 
-    with pytest.raises(RuntimeError, match="ONEVISION_API_KEY.*mykeys"):
+    with pytest.raises(RuntimeError, match="needs your 1Vision key.*mykeys"):
         asyncio.run(controller._install_custom_node(ARCHIVE_NODE))
     assert requests == []
 
@@ -6649,3 +6650,58 @@ def test_an_unsafe_node_zip_is_refused_and_leaves_nothing(tmp_path, monkeypatch,
         asyncio.run(controller._install_custom_node(ARCHIVE_NODE))
     assert not nodes_dir.exists() or not any(nodes_dir.iterdir())
     assert not (tmp_path / "escape.py").exists()
+
+
+def test_the_key_typed_on_the_page_is_saved_and_used(tmp_path, monkeypatch) -> None:
+    key_file = tmp_path / "workspace" / ".1vision" / "api_key"
+    monkeypatch.setattr(launcher_app, "ONEVISION_KEY_FILE", key_file)
+    monkeypatch.delenv("ONEVISION_API_KEY", raising=False)
+    key = "1v_" + "c" * 48
+
+    with TestClient(launcher_app.app) as client:
+        assert client.get("/api/onevision-key").json() == {"saved": False}
+        refused = client.post("/api/onevision-key", json={"key": "not-a-key"})
+        assert refused.status_code == 400
+        assert "not-a-key" not in refused.text
+        assert not key_file.exists()
+
+        assert client.post("/api/onevision-key", json={"key": f"  {key} "}).json() == {
+            "saved": True
+        }
+        # The page learns that a key exists, never the key itself.
+        status = client.get("/api/onevision-key")
+        assert status.json() == {"saved": True}
+        assert key not in status.text
+
+    assert launcher_app.onevision_api_key() == key
+    # A RunPod env var still wins, for anyone who set it in the template.
+    monkeypatch.setenv("ONEVISION_API_KEY", "1v_" + "d" * 48)
+    assert launcher_app.onevision_api_key() == "1v_" + "d" * 48
+
+
+def test_the_page_knows_which_workflows_need_the_key() -> None:
+    workflows = {item["id"]: item for item in launcher_app.public_catalog()["workflows"]}
+    assert workflows["krea-2-extended"]["needs_onevision_key"] is True
+    assert not any(
+        item["needs_onevision_key"] for key, item in workflows.items() if key != "krea-2-extended"
+    )
+
+
+def test_skipping_the_key_installs_everything_but_the_private_nodes(monkeypatch) -> None:
+    started: list = []
+
+    async def fake_start(workflow, shared=None):
+        started.append(workflow)
+        return {"status": "running"}
+
+    monkeypatch.setattr(launcher_app.controller, "start", fake_start)
+    with TestClient(launcher_app.app) as client:
+        client.post("/api/install/krea-2-extended?skip_private=true")
+        client.post("/api/install/krea-2-extended")
+
+    skipped, full = (
+        [node["name"] for node in workflow["custom_nodes"]] for workflow in started
+    )
+    assert "ComfyUI-1Vision-iPhoneCam" not in skipped
+    assert "ComfyUI-1Vision-iPhoneCam" in full
+    assert len(skipped) == len(full) - 1

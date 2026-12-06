@@ -154,6 +154,16 @@ class CustomNodeRequest(BaseModel):
     url: str
 
 
+class OnevisionKeyRequest(BaseModel):
+    key: SecretStr = SecretStr("")
+
+    @field_validator("key", mode="before")
+    @classmethod
+    def _as_text(cls, value: Any) -> str:
+        # Same reason as AccountLoginRequest: a wrong type must not echo the key.
+        return value if isinstance(value, str) else ""
+
+
 class AccountLoginRequest(BaseModel):
     """Both fields default and coerce so no validation error can echo the password.
 
@@ -620,7 +630,11 @@ def public_catalog() -> dict[str, Any]:
     return {
         "version": catalog.get("version", 1),
         "workflows": [
-            {key: value for key, value in workflow.items() if key in allowed}
+            {
+                **{key: value for key, value in workflow.items() if key in allowed},
+                # Lets the page ask for the key before the install starts.
+                "needs_onevision_key": needs_onevision_key(workflow),
+            }
             for workflow in catalog["workflows"]
         ],
     }
@@ -673,8 +687,45 @@ NODE_ARCHIVE_MAX_BYTES = 50 * 1024**2
 NODE_ARCHIVE_VERSION_FILE = ".1vision-version"
 
 
+ONEVISION_KEY_FORMAT = re.compile(r"1v_[0-9a-f]{48}")
+# On the network volume, so a key typed once survives pod restarts. The env var
+# still wins when set, for anyone who prefers the RunPod template field.
+ONEVISION_KEY_FILE = Path(
+    os.getenv("ONEVISION_KEY_FILE", "/workspace/.1vision/onevision_api_key")
+)
+
+
 def onevision_api_key() -> str:
-    return os.getenv("ONEVISION_API_KEY", "").strip()
+    from_env = os.getenv("ONEVISION_API_KEY", "").strip()
+    if from_env:
+        return from_env
+    try:
+        return ONEVISION_KEY_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def save_onevision_api_key(key: str) -> None:
+    ONEVISION_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = ONEVISION_KEY_FILE.with_name(f".{ONEVISION_KEY_FILE.name}.{uuid4().hex}")
+    # Created owner-only, so the key is never readable by others even briefly.
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(key)
+    temporary.replace(ONEVISION_KEY_FILE)
+
+
+def needs_onevision_key(workflow: dict[str, Any]) -> bool:
+    return any(node.get("archive_url") for node in workflow.get("custom_nodes", []))
+
+
+def without_private_nodes(workflow: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **workflow,
+        "custom_nodes": [
+            node for node in workflow.get("custom_nodes", []) if not node.get("archive_url")
+        ],
+    }
 
 
 async def fetch_node_archive(url: str, headers: dict[str, str]) -> httpx.Response:
@@ -4196,8 +4247,8 @@ class JobController:
         key = onevision_api_key()
         if not key:
             raise RuntimeError(
-                f"{name} requires ONEVISION_API_KEY. Copy your key from "
-                f"1visionai.com/mykeys into the pod's environment variables."
+                f"{name} needs your 1Vision key. Install the workflow again and "
+                f"paste the key from 1visionai.com/mykeys when asked."
             )
 
         destination = (CUSTOM_NODES_DIR / name).resolve()
@@ -4489,8 +4540,30 @@ async def diagnostics_report() -> str:
     return render_install_report(diagnostics.export(), tier=tier)
 
 
+@app.get("/api/onevision-key")
+async def onevision_key_status() -> dict[str, Any]:
+    # Whether one is saved, never the key itself.
+    return {"saved": bool(onevision_api_key())}
+
+
+@app.post("/api/onevision-key")
+async def set_onevision_key(request: OnevisionKeyRequest) -> dict[str, Any]:
+    key = request.key.get_secret_value().strip()
+    if not ONEVISION_KEY_FORMAT.fullmatch(key):
+        raise HTTPException(
+            status_code=400,
+            detail="That does not look like a 1Vision key. It starts with 1v_; "
+            "copy it from 1visionai.com/mykeys.",
+        )
+    try:
+        await asyncio.to_thread(save_onevision_api_key, key)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not save the key: {exc}") from exc
+    return {"saved": True}
+
+
 @app.post("/api/install/{workflow_id}")
-async def install(workflow_id: str) -> dict[str, Any]:
+async def install(workflow_id: str, skip_private: bool = False) -> dict[str, Any]:
     # fresh=True: the URLs the API hands back are time limited.
     catalog_data = await asyncio.to_thread(load_catalog, True)
     workflow = next(
@@ -4499,6 +4572,8 @@ async def install(workflow_id: str) -> dict[str, Any]:
     )
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow not found.")
+    if skip_private:
+        workflow = without_private_nodes(workflow)
     # Built from the whole catalog: the duplicates worth linking are cross-workflow.
     return await controller.start(workflow, shared_destinations(catalog_data))
 
