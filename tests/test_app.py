@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import errno
 import hashlib
+import io
 import importlib
 import json
 import os
@@ -12,10 +13,12 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -282,14 +285,18 @@ def test_krea_2_extended_installer_matches_the_runpod_manifest() -> None:
         "RES4LYF",
         "comfyui_controlnet_aux",
         "ComfyUI-Krea2-Ostris-Edit",
+        "ComfyUI-1Vision-iPhoneCam",
     ]
     # The UltraReal workflow loads this pose LoRA even with the pose switched off.
     assert "models/loras/krea2_turbo_openpose_controlnet.safetensors" in [
         item["destination"] for item in installer["files"]
     ]
-    controlnet_aux = installer["custom_nodes"][-2]
+    controlnet_aux = installer["custom_nodes"][-3]
     assert "torch==2.10.0+cu128" in controlnet_aux["requirements_constraints"]
     assert controlnet_aux["requirements_timeout"] <= 600
+    assert installer["custom_nodes"][-1]["archive_url"] == (
+        "https://1visionai.com/api/runtime/nodes/ComfyUI-1Vision-iPhoneCam"
+    )
 
     res4lyf_refs = {
         node["ref"]
@@ -5040,6 +5047,8 @@ def test_the_audit_walks_each_pinned_pack_once() -> None:
         node
         for workflow in catalog["workflows"]
         for node in workflow.get("custom_nodes", [])
+        # Private packs are zips from 1visionai.com: there is no repo to audit.
+        if "archive_url" not in node
     ]
     assert len(packs) < len(listed)
     assert len(packs) == len({(node["repo"], node["ref"]) for node in listed})
@@ -6507,3 +6516,136 @@ def test_unsafe_requirement_settings_are_refused(tmp_path, monkeypatch, field, v
 
     with pytest.raises(RuntimeError, match="Custom node comfyui_controlnet_aux"):
         asyncio.run(controller._install_custom_node(node))
+
+
+ARCHIVE_NODE = {
+    "name": "ComfyUI-1Vision-iPhoneCam",
+    "archive_url": "https://1visionai.com/api/runtime/nodes/ComfyUI-1Vision-iPhoneCam",
+}
+
+
+def _node_zip(files: dict[str, str]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, text in files.items():
+            archive.writestr(name, text)
+    return buffer.getvalue()
+
+
+def _archive_harness(tmp_path, monkeypatch, responses: list, key: str = "1v_" + "a" * 48):
+    nodes_dir = tmp_path / "custom_nodes"
+    monkeypatch.setattr(launcher_app, "CUSTOM_NODES_DIR", nodes_dir)
+    monkeypatch.setenv("ONEVISION_API_KEY", key)
+    requests: list = []
+
+    async def fake_fetch(url, headers):
+        requests.append((url, dict(headers)))
+        return responses.pop(0)
+
+    monkeypatch.setattr(launcher_app, "fetch_node_archive", fake_fetch)
+    return launcher_app.JobController(), nodes_dir, requests
+
+
+def test_a_private_node_is_downloaded_with_the_key_and_kept_up_to_date(
+    tmp_path, monkeypatch
+) -> None:
+    name = ARCHIVE_NODE["name"]
+    body = _node_zip({f"{name}/__init__.py": "# v1\n", f"{name}/nodes.py": "x = 1\n"})
+    etag = '"' + "b" * 32 + '"'
+    url = ARCHIVE_NODE["archive_url"]
+    controller, nodes_dir, requests = _archive_harness(
+        tmp_path,
+        monkeypatch,
+        [
+            httpx.Response(200, content=body, headers={"ETag": etag}),
+            httpx.Response(304, headers={"ETag": etag}),
+        ],
+    )
+
+    asyncio.run(controller._install_custom_node(ARCHIVE_NODE))
+    installed = nodes_dir / name
+    assert (installed / "__init__.py").read_text() == "# v1\n"
+    assert (installed / ".1vision-version").read_text() == etag
+    assert requests[0] == (url, {"Authorization": "Bearer 1v_" + "a" * 48})
+    assert controller.state.restart_required
+    assert not list(nodes_dir.glob(".*staging*"))
+
+    # A second install asks "anything new?" and leaves the folder alone on 304.
+    (installed / "local.txt").write_text("kept")
+    asyncio.run(controller._install_custom_node(ARCHIVE_NODE))
+    assert requests[1][1]["If-None-Match"] == etag
+    assert (installed / "local.txt").read_text() == "kept"
+
+
+def test_a_new_private_node_version_replaces_the_old_folder(tmp_path, monkeypatch) -> None:
+    name = ARCHIVE_NODE["name"]
+    installed = tmp_path / "custom_nodes" / name
+    installed.mkdir(parents=True)
+    (installed / "__init__.py").write_text("# v1\n")
+    (installed / "stale.py").write_text("old")
+    (installed / ".1vision-version").write_text('"' + "1" * 32 + '"')
+    body = _node_zip({f"{name}/__init__.py": "# v2\n"})
+    controller, _, requests = _archive_harness(
+        tmp_path, monkeypatch, [httpx.Response(200, content=body, headers={"ETag": '"' + "2" * 32 + '"'})]
+    )
+
+    asyncio.run(controller._install_custom_node(ARCHIVE_NODE))
+    assert requests[0][1]["If-None-Match"] == '"' + "1" * 32 + '"'
+    assert (installed / "__init__.py").read_text() == "# v2\n"
+    assert not (installed / "stale.py").exists()
+
+
+def test_a_private_node_without_a_key_says_where_to_get_one(tmp_path, monkeypatch) -> None:
+    controller, _, requests = _archive_harness(tmp_path, monkeypatch, [], key="")
+
+    with pytest.raises(RuntimeError, match="ONEVISION_API_KEY.*mykeys"):
+        asyncio.run(controller._install_custom_node(ARCHIVE_NODE))
+    assert requests == []
+
+
+def test_a_refused_key_shows_the_sites_reason(tmp_path, monkeypatch) -> None:
+    controller, nodes_dir, _ = _archive_harness(
+        tmp_path,
+        monkeypatch,
+        [httpx.Response(403, json={"error": "This key's account has no active purchase."})],
+    )
+
+    with pytest.raises(RuntimeError, match=r"\(403\): This key's account has no active purchase"):
+        asyncio.run(controller._install_custom_node(ARCHIVE_NODE))
+    assert not (nodes_dir / ARCHIVE_NODE["name"]).exists()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://1visionai.com/api/runtime/nodes/x",
+        "https://evil.test/api/runtime/nodes/x",
+        "https://1visionai.com.evil.test/x",
+    ],
+)
+def test_private_nodes_only_come_from_1visionai_over_https(tmp_path, monkeypatch, url) -> None:
+    controller, _, requests = _archive_harness(tmp_path, monkeypatch, [])
+
+    with pytest.raises(RuntimeError, match="1visionai.com over HTTPS"):
+        asyncio.run(controller._install_custom_node({**ARCHIVE_NODE, "archive_url": url}))
+    assert requests == []
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"ComfyUI-1Vision-iPhoneCam/__init__.py": "", "../escape.py": ""},
+        {"ComfyUI-1Vision-iPhoneCam/__init__.py": "", "/abs.py": ""},
+        {"ComfyUI-1Vision-iPhoneCam/__init__.py": "", "Other/__init__.py": ""},
+        {"ComfyUI-1Vision-iPhoneCam/nodes.py": ""},
+    ],
+)
+def test_an_unsafe_node_zip_is_refused_and_leaves_nothing(tmp_path, monkeypatch, files) -> None:
+    controller, nodes_dir, _ = _archive_harness(
+        tmp_path, monkeypatch, [httpx.Response(200, content=_node_zip(files))]
+    )
+
+    with pytest.raises(RuntimeError, match="ComfyUI-1Vision-iPhoneCam"):
+        asyncio.run(controller._install_custom_node(ARCHIVE_NODE))
+    assert not nodes_dir.exists() or not any(nodes_dir.iterdir())
+    assert not (tmp_path / "escape.py").exists()

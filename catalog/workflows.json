@@ -1,5 +1,5 @@
 {
-  "version": 22,
+  "version": 23,
   "workflows": [
     {
       "accent": "#5271ff",
@@ -72,9 +72,13 @@
           "name": "ComfyUI-Krea2-Ostris-Edit",
           "ref": "7756566160c4a1b24bb1bd9f0ff3ced1a83d7547",
           "repo": "https://github.com/ostris/ComfyUI-Krea2-Ostris-Edit.git"
+        },
+        {
+          "archive_url": "https://1visionai.com/api/runtime/nodes/ComfyUI-1Vision-iPhoneCam",
+          "name": "ComfyUI-1Vision-iPhoneCam"
         }
       ],
-      "description": "Install the extended Krea 2 model stack, seven workflow LoRAs, a pose ControlNet LoRA, upscaler, detection models and nine supporting custom-node packs.",
+      "description": "Install the extended Krea 2 model stack, seven workflow LoRAs, a pose ControlNet LoRA, upscaler, detection models and nine supporting custom-node packs and the 1Vision iPhone Camera nodes.",
       "estimated_size": "Approx. 25.9 GB",
       "files": [
         {

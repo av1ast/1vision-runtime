@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import io
 import json
 import os
 import re
@@ -663,6 +664,51 @@ def huggingface_token() -> str:
 
 def host_matches(hostname: str, allowed: tuple[str, ...]) -> bool:
     return any(hostname == host or hostname.endswith(f".{host}") for host in allowed)
+
+
+# Private node packs (iPhoneCam) are not on GitHub: 1visionai.com serves them as a
+# zip to buyers, against the personal key from 1visionai.com/mykeys.
+ONEVISION_NODE_HOSTS = ("1visionai.com",)
+NODE_ARCHIVE_MAX_BYTES = 50 * 1024**2
+NODE_ARCHIVE_VERSION_FILE = ".1vision-version"
+
+
+def onevision_api_key() -> str:
+    return os.getenv("ONEVISION_API_KEY", "").strip()
+
+
+async def fetch_node_archive(url: str, headers: dict[str, str]) -> httpx.Response:
+    async with httpx.AsyncClient(timeout=120, follow_redirects=False) as client:
+        return await client.get(url, headers=headers)
+
+
+def extract_node_archive(body: bytes, name: str, target: Path) -> None:
+    """Unpack a node zip into target/name, refusing anything that could land elsewhere."""
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(body))
+    except zipfile.BadZipFile as exc:
+        raise RuntimeError(f"{name}: the download is not a valid zip.") from exc
+    with archive:
+        members = archive.infolist()
+        total = 0
+        for member in members:
+            path = PurePosixPath(member.filename)
+            is_symlink = (member.external_attr >> 16) & 0o170000 == 0o120000
+            if (
+                "\\" in member.filename
+                or path.is_absolute()
+                or ".." in path.parts
+                or not path.parts
+                or path.parts[0] != name
+                or is_symlink
+            ):
+                raise RuntimeError(f"{name}: the zip holds an unsafe path {member.filename!r}.")
+            total += member.file_size
+        if total > NODE_ARCHIVE_MAX_BYTES:
+            raise RuntimeError(f"{name}: the zip unpacks to more than 50 MB.")
+        if f"{name}/__init__.py" not in {member.filename for member in members}:
+            raise RuntimeError(f"{name}: the zip has no {name}/__init__.py.")
+        archive.extractall(target)
 
 
 def should_verify_digest(file_spec: dict[str, Any], expected_size: int) -> bool:
@@ -3905,6 +3951,12 @@ class JobController:
         name = str(node.get("name", "")).strip()
         if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
             raise RuntimeError(f"Unsafe custom node name: {name!r}")
+        if node.get("archive_url"):
+            await self._install_archive_node(name, str(node["archive_url"]), step)
+            total_seconds = time.monotonic() - started
+            print(f"1Vision launcher: {name}: total {total_seconds:.1f}s", flush=True)
+            diagnostics.record_node(name=name, total_seconds=total_seconds)
+            return
         repo = str(node.get("repo", "")).strip()
         if not repo.startswith("https://github.com/"):
             raise RuntimeError(f"Custom node {name} must use a GitHub HTTPS URL.")
@@ -4134,6 +4186,68 @@ class JobController:
             total_seconds=total_seconds,
             retried_with_isolation=retried_with_isolation,
         )
+
+    async def _install_archive_node(self, name: str, url: str, step: Any) -> None:
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not host_matches(
+            (parts.hostname or "").lower(), ONEVISION_NODE_HOSTS
+        ):
+            raise RuntimeError(f"Custom node {name} must come from 1visionai.com over HTTPS.")
+        key = onevision_api_key()
+        if not key:
+            raise RuntimeError(
+                f"{name} requires ONEVISION_API_KEY. Copy your key from "
+                f"1visionai.com/mykeys into the pod's environment variables."
+            )
+
+        destination = (CUSTOM_NODES_DIR / name).resolve()
+        if not destination.is_relative_to(CUSTOM_NODES_DIR.resolve()):
+            raise RuntimeError(f"Unsafe custom node destination: {name}")
+        version_file = destination / NODE_ARCHIVE_VERSION_FILE
+
+        headers = {"Authorization": f"Bearer {key}"}
+        # Only an intact install may skip the download: a folder without its
+        # __init__.py is replaced even when its version matches.
+        if version_file.is_file() and (destination / "__init__.py").is_file():
+            headers["If-None-Match"] = version_file.read_text(encoding="utf-8").strip()
+
+        step("downloading")
+        try:
+            response = await fetch_node_archive(url, headers)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Could not reach 1visionai.com for {name}: {exc}") from exc
+        if response.status_code == 304:
+            print(f"1Vision launcher: {name}: already the latest version.", flush=True)
+            return
+        if response.status_code != 200:
+            try:
+                reason = str(response.json().get("error") or "")
+            except ValueError:
+                reason = ""
+            raise RuntimeError(
+                f"1visionai.com refused {name} ({response.status_code})"
+                + (f": {reason}" if reason else ".")
+            )
+        if len(response.content) > NODE_ARCHIVE_MAX_BYTES:
+            raise RuntimeError(f"{name}: the download is larger than 50 MB.")
+
+        step("unpacking")
+        staging = CUSTOM_NODES_DIR / f".{name}.staging-{uuid4().hex}"
+        try:
+            await asyncio.to_thread(extract_node_archive, response.content, name, staging)
+            etag = response.headers.get("etag", "").strip()
+            if re.fullmatch(r'"[0-9a-f]{8,64}"', etag):
+                (staging / name / NODE_ARCHIVE_VERSION_FILE).write_text(etag, encoding="utf-8")
+            # Swap only once the new copy is complete, so a failed download never
+            # leaves the pod with no node at all.
+            if destination.is_symlink() or destination.is_file():
+                destination.unlink()
+            elif destination.exists():
+                shutil.rmtree(destination)
+            (staging / name).rename(destination)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        self.state.restart_required = True
 
     async def _install_node_requirements(
         self,
